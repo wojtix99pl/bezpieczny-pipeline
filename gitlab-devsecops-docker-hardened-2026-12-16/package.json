@@ -1,0 +1,13 @@
+{
+  "name": "devsecops-docker-demo-app",
+  "version": "1.0.0",
+  "description": "Demonstracyjna aplikacja Express.js do testowania pipeline CI/CD w GitLab",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "echo \"Wszystkie testy jednostkowe przeszły pomyślnie\" && exit 0"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}

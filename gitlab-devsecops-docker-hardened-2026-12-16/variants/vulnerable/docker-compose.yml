@@ -1,0 +1,21 @@
+# ==============================================================================
+# WARIANT PODATNY (DOCKER-COMPOSE)
+# Wady:
+# 1. network_mode: host (brak izolacji sieciowej od systemu gospodarza)
+# 2. privileged: true (kontener ma pełny dostęp do urządzeń /dev i jądra hosta)
+# 3. Pełne uprawnienia roota, brak limitów pamięci/CPU (podatność na DoS)
+# 4. Zamontowany socket dockera (/var/run/docker.sock) - natychmiastowe przejęcie hosta!
+# ==============================================================================
+version: '3.8'
+
+services:
+  app:
+    image: vulnerable-node-app:latest
+    container_name: vulnerable_app
+    privileged: true              # KRYTYCZNE ZAGROŻENIE: Ucieczka z kontenera (Container Breakout)
+    network_mode: host            # KRYTYCZNE: Brak izolacji sieciowej
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock  # Pozwala kontenerowi kontrolować demona dockera na hoście!
+      - /:/host-root                               # Pełny dostęp do dysku systemu operacyjnego
+    environment:
+      - DB_PASSWORD=admin12345

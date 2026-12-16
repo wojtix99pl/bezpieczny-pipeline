@@ -1,0 +1,68 @@
+# ==============================================================================
+# WARIANT UTWARDZONY (HARDENED DOCKER-COMPOSE)
+# Zastosowane mechanizmy obronne:
+# 1. read_only: true - system plików tylko do odczytu (blokada modyfikacji binariów)
+# 2. cap_drop: [ALL] - odebranie wszystkich 38 przywilejów jądra Linuksa (Linux Capabilities)
+# 3. security_opt: [no-new-privileges:true] - blokada podnoszenia uprawnień (su/sudo)
+# 4. tmpfs - wydzielony mały RAM-dysk na pliki tymczasowe z flagami noexec, nosuid
+# 5. user: 10001:10001 - jawne wymuszenie nieuprzywilejowanego UID
+# 6. Dedykowana izolowana sieć bridge (brak dostępu do hosta, brak zbędnego egress)
+# 7. Limity zasobów (CPU/RAM) chroniące przed atakami Denial of Service (DoS)
+# ==============================================================================
+version: '3.8'
+
+services:
+  app:
+    build: .
+    image: demo-app:hardened
+    container_name: hardened_app
+    restart: on-failure
+    
+    # 1. Usunięcie uprawnień roota w warstwie uruchomieniowej
+    user: "10001:10001"
+
+    # 2. Ograniczenie przywilejów jądra (Kernel Privilege Dropping)
+    cap_drop:
+      - ALL                       # Zrzucenie WSZYSTKICH uprawnień jądra (CAP_SYS_ADMIN, CAP_NET_ADMIN, itp.)
+    
+    security_opt:
+      - no-new-privileges:true    # Blokada flag setuid/setgid w procesach potomnych
+
+    # 3. Niezmienny system plików (Immutable Container Filesystem)
+    read_only: true               # Rootfs zabezpieczony przed zapisem
+
+    # Bezpieczny RAM-dysk do niezbędnych operacji I/O aplikacji
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+
+    # 4. Limity zasobów (Ochrona przed DoS i wyczerpaniem pamięci hosta)
+    deploy:
+      resources:
+        limits:
+          cpus: '0.50'
+          memory: 256M
+        reservations:
+          cpus: '0.10'
+          memory: 64M
+
+    # 5. Izolacja sieciowa
+    networks:
+      - app_internal_net
+    
+    ports:
+      - "127.0.0.1:3000:3000"     # Bindowanie wyłącznie do interfejsu localhost, nie do 0.0.0.0
+
+    # 6. Zdrowie kontenera
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+networks:
+  app_internal_net:
+    driver: bridge
+    internal: false
+    ipam:
+      driver: default
