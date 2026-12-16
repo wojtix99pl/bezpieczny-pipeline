@@ -1,0 +1,120 @@
+# ==============================================================================
+# BEZPIECZNY PIPELINE DEVSECOPS - GITHUB ACTIONS (.github/workflows/devsecops.yml)
+# Darmowy odpowiednik GitLab CI/CD (nie wymaga karty kredytowej!)
+# Etapy: Gitleaks -> Hadolint & Trivy Config -> npm audit -> Trivy Image -> Dockle -> Hardened Runtime Test
+# ==============================================================================
+name: DevSecOps Docker Hardening Pipeline
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  # ----------------- ETAP 1: WYKRYWANIE WYCIEKÓW SEKRETÓW -----------------
+  secret-detection:
+    name: "1. Secret Detection (Gitleaks)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Skanowanie repozytorium przez Gitleaks
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo" zricethezav/gitleaks:latest \
+            detect --source=/repo --config=/repo/.gitleaks.toml --verbose --redact
+
+  # ----------------- ETAP 2: LINTING & MISCONFIG -----------------
+  lint-and-misconfig:
+    name: "2. Lint & Misconfig (Hadolint + Trivy)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Hadolint - audyt Dockerfile wg CIS Docker
+        run: docker run --rm -i hadolint/hadolint:latest-alpine hadolint --failure-threshold error - < Dockerfile
+      - name: Trivy Config - audyt docker-compose.yml
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/workspace" aquasec/trivy:latest \
+            config --exit-code 1 --severity HIGH,CRITICAL --skip-dirs /workspace/variants /workspace
+
+  # ----------------- ETAP 3: SKANOWANIE ZALEŻNOŚCI (SCA) -----------------
+  dependency-scan:
+    name: "3. Dependency Scan (npm audit)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Audyt bibliotek produkcyjnych (SCA)
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          npm audit --audit-level=high
+
+  # ----------------- ETAP 4: BUDOWANIE I SKANOWANIE OBRAZU (TRIVY) -----------------
+  build-and-scan-image:
+    name: "4. Build & Trivy Image CVE Scan"
+    runs-on: ubuntu-latest
+    needs: [secret-detection, lint-and-misconfig, dependency-scan]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Budowanie wieloetapowego obrazu Dockera
+        run: docker build --pull --no-cache -t demo-app:hardened .
+      - name: Skanowanie obrazu pod kątem podatności CVE (Trivy)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest \
+            image --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed demo-app:hardened
+      - name: Eksport czystego obrazu do kolejnego etapu
+        run: docker save demo-app:hardened -o demo-app.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hardened-image
+          path: demo-app.tar
+          retention-days: 1
+
+  # ----------------- ETAP 5: AUDYT UTWARDZENIA (DOCKLE / CIS BENCHMARK) -----------------
+  container-hardening-audit:
+    name: "5. Hardening Audit (Dockle CIS)"
+    runs-on: ubuntu-latest
+    needs: [build-and-scan-image]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hardened-image
+      - name: Wczytanie obrazu do demona Dockera
+        run: docker load -i demo-app.tar
+      - name: Audyt Dockle (CIS Docker Benchmark)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock goodwithtech/dockle:latest \
+            --exit-code 1 --exit-level fatal demo-app:hardened
+
+  # ----------------- ETAP 6: WDROŻENIE I TEST IZOLACJI RUNTIME -----------------
+  deploy-and-verify:
+    name: "6. Hardened Deploy & Runtime Verification"
+    runs-on: ubuntu-latest
+    needs: [container-hardening-audit]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hardened-image
+      - name: Wczytanie i uruchomienie utwardzonego kontenera
+        run: |
+          docker load -i demo-app.tar
+          docker run -d --name hardened_app \
+            --user 10001:10001 \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -p 127.0.0.1:3000:3000 \
+            demo-app:hardened
+          sleep 3
+      - name: Weryfikacja Healthcheck i izolacji (Non-root + Read-Only)
+        run: |
+          curl -sf http://127.0.0.1:3000/health
+          echo ""
+          echo "Tozsamosc procesu w kontenerze:"
+          docker exec hardened_app id
+          echo "Test blokady zapisu na systemie plikow:"
+          if docker exec hardened_app touch /app/hack.sh 2>/dev/null; then exit 1; else echo "OK: Read-only filesystem zablokowal zapis!"; fi
