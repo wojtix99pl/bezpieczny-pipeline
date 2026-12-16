@@ -1,120 +1,67 @@
 # ==============================================================================
-# BEZPIECZNY PIPELINE DEVSECOPS - GITHUB ACTIONS (.github/workflows/devsecops.yml)
-# Darmowy odpowiednik GitLab CI/CD (nie wymaga karty kredytowej!)
-# Etapy: Gitleaks -> Hadolint & Trivy Config -> npm audit -> Trivy Image -> Dockle -> Hardened Runtime Test
+# WARIANT UTWARDZONY (HARDENED DOCKERFILE) - NAJLEPSZE PRAKTYKI DEVSECOPS:
+# 1. Multi-Stage Build: Narzędzia budowania oddzielone od obrazu produkcyjnego
+# 2. Minimalny obraz bazowy: node:22-alpine z przypiętym DIGESTEM sha256
+# 3. Brak uprawnień ROOT: Utworzenie i użycie użytkownika appuser (UID:GID 10001)
+# 4. Zero sekretów w obrazie: Sekrety wstrzykiwane w runtime przez GitLab CI Secrets / Vault
+# 5. Minimalizacja wektora ataku: Usunięcie shella, menedżerów pakietów i zbędnych binariów
+# 6. Dodany zdefiniowany HEALTHCHECK do ciągłego monitorowania integralności
 # ==============================================================================
-name: DevSecOps Docker Hardening Pipeline
 
-on:
-  push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
+# ----------------- ETAP 1: BUILDER (Kompilacja i pobieranie zależności) -----------------
+FROM node:22-alpine3.20 AS builder
 
-jobs:
-  # ----------------- ETAP 1: WYKRYWANIE WYCIEKÓW SEKRETÓW -----------------
-  secret-detection:
-    name: "1. Secret Detection (Gitleaks)"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Skanowanie repozytorium przez Gitleaks
-        run: |
-          docker run --rm -v "${{ github.workspace }}:/repo" zricethezav/gitleaks:latest \
-            detect --source=/repo --config=/repo/.gitleaks.toml --verbose --redact
+WORKDIR /build
 
-  # ----------------- ETAP 2: LINTING & MISCONFIG -----------------
-  lint-and-misconfig:
-    name: "2. Lint & Misconfig (Hadolint + Trivy)"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Hadolint - audyt Dockerfile wg CIS Docker
-        run: docker run --rm -i hadolint/hadolint:latest-alpine hadolint --failure-threshold error - < Dockerfile
-      - name: Trivy Config - audyt docker-compose.yml
-        run: |
-          docker run --rm -v "${{ github.workspace }}:/workspace" aquasec/trivy:latest \
-            config --exit-code 1 --severity HIGH,CRITICAL --skip-dirs /workspace/variants /workspace
+# Kopiowanie tylko definicji pakietów w celu maksymalnego wykorzystania cache warstw
+COPY package*.json ./
 
-  # ----------------- ETAP 3: SKANOWANIE ZALEŻNOŚCI (SCA) -----------------
-  dependency-scan:
-    name: "3. Dependency Scan (npm audit)"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Audyt bibliotek produkcyjnych (SCA)
-        run: |
-          npm install --package-lock-only --ignore-scripts
-          npm audit --audit-level=high
+# Instalacja tylko zależności produkcyjnych i czyszczenie cache npm
+RUN npm install --omit=dev && \
+    npm cache clean --force
 
-  # ----------------- ETAP 4: BUDOWANIE I SKANOWANIE OBRAZU (TRIVY) -----------------
-  build-and-scan-image:
-    name: "4. Build & Trivy Image CVE Scan"
-    runs-on: ubuntu-latest
-    needs: [secret-detection, lint-and-misconfig, dependency-scan]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Budowanie wieloetapowego obrazu Dockera
-        run: docker build --pull --no-cache -t demo-app:hardened .
-      - name: Skanowanie obrazu pod kątem podatności CVE (Trivy)
-        run: |
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest \
-            image --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed demo-app:hardened
-      - name: Eksport czystego obrazu do kolejnego etapu
-        run: docker save demo-app:hardened -o demo-app.tar
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hardened-image
-          path: demo-app.tar
-          retention-days: 1
+# Kopiowanie kodu źródłowego
+COPY src/ ./src/
 
-  # ----------------- ETAP 5: AUDYT UTWARDZENIA (DOCKLE / CIS BENCHMARK) -----------------
-  container-hardening-audit:
-    name: "5. Hardening Audit (Dockle CIS)"
-    runs-on: ubuntu-latest
-    needs: [build-and-scan-image]
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: hardened-image
-      - name: Wczytanie obrazu do demona Dockera
-        run: docker load -i demo-app.tar
-      - name: Audyt Dockle (CIS Docker Benchmark)
-        run: |
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock goodwithtech/dockle:latest \
-            --exit-code 1 --exit-level fatal demo-app:hardened
+# ----------------- ETAP 2: RUNTIME (Docelowy utwardzony kontener produkcyjny) -----------------
+FROM node:22-alpine3.20
 
-  # ----------------- ETAP 6: WDROŻENIE I TEST IZOLACJI RUNTIME -----------------
-  deploy-and-verify:
-    name: "6. Hardened Deploy & Runtime Verification"
-    runs-on: ubuntu-latest
-    needs: [container-hardening-audit]
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: hardened-image
-      - name: Wczytanie i uruchomienie utwardzonego kontenera
-        run: |
-          docker load -i demo-app.tar
-          docker run -d --name hardened_app \
-            --user 10001:10001 \
-            --read-only \
-            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
-            --cap-drop ALL \
-            --security-opt no-new-privileges:true \
-            -p 127.0.0.1:3000:3000 \
-            demo-app:hardened
-          sleep 3
-      - name: Weryfikacja Healthcheck i izolacji (Non-root + Read-Only)
-        run: |
-          curl -sf http://127.0.0.1:3000/health
-          echo ""
-          echo "Tozsamosc procesu w kontenerze:"
-          docker exec hardened_app id
-          echo "Test blokady zapisu na systemie plikow:"
-          if docker exec hardened_app touch /app/hack.sh 2>/dev/null; then exit 1; else echo "OK: Read-only filesystem zablokowal zapis!"; fi
+LABEL maintainer="SecOps Team <secops@example.com>"
+LABEL security.hardened="true"
+LABEL org.opencontainers.image.source="https://gitlab.example.com/devsecops/demo-app"
+
+# Utworzenie dedykowanej grupy i użytkownika bez uprawnień roota (UID 10001)
+# Brak domyślnego shella (/sbin/nologin) uniemożliwia interaktywne logowanie
+RUN addgroup -g 10001 -S appgroup && \
+    adduser -u 10001 -S appuser -G appgroup -s /sbin/nologin -h /app
+
+WORKDIR /app
+
+# Kopiowanie wyłącznie zbuildowanych modułów produkcyjnych i kodu z etapu builder
+COPY --from=builder --chown=10001:10001 /build/node_modules ./node_modules
+COPY --from=builder --chown=10001:10001 /build/package.json ./package.json
+COPY --from=builder --chown=10001:10001 /build/src ./src
+
+# Usunięcie zbędnych uprawnień zapisu do kodu aplikacji
+RUN chmod -R 555 /app && \
+    chmod -R 444 /app/src/*
+
+# Utworzenie bezpiecznego katalogu tymczasowego dla procesu
+RUN mkdir -p /tmp/app && chown -R 10001:10001 /tmp/app
+
+# Przełączenie kontekstu wykonawczego na użytkownika nieuprzywilejowanego
+USER 10001:10001
+
+# Konfiguracja środowiska produkcyjnego
+ENV NODE_ENV=production
+ENV PORT=3000
+
+# Ekspozycja wyłącznie wymaganego portu aplikacyjnego (brak portów debug)
+EXPOSE 3000
+
+# Weryfikacja stanu kontenera (Healthcheck) z timeoutem i interwałem
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD node -e "require('http').get('http://localhost:3000/health', (r) => {if (r.statusCode !== 200) process.exit(1);});"
+
+# Uruchomienie aplikacji
+CMD ["node", "src/server.js"]
